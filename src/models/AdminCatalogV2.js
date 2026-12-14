@@ -104,7 +104,10 @@ export default class AdminCatalogV2 {
              GROUP BY st.id`
         )) || [];
         const shopCount = new Map(shops.map((r) => [r.id, count(r)]));
-        const dedicated = (await query('SELECT shop_type_id, COUNT(*) AS n FROM product_shop_type_assignments GROUP BY shop_type_id')) || [];
+        const dedicated = (await query(
+            `SELECT a.shop_type_id, COUNT(*) AS n FROM product_shop_type_assignments a
+             JOIN catalog_products p ON p.id = a.product_id WHERE p.deleted_at IS NULL GROUP BY a.shop_type_id`
+        )) || [];
         const dedicatedCount = new Map(dedicated.map((r) => [r.shop_type_id, count(r)]));
         const common = (await query(
             "SELECT business_category_id, COUNT(*) AS n FROM catalog_products WHERE scope = 'common' AND deleted_at IS NULL GROUP BY business_category_id"
@@ -538,18 +541,17 @@ export default class AdminCatalogV2 {
         return AdminCatalogV2.findProduct(id);
     }
 
-    /** hidden when a shop's menu uses it (their menus and bills keep it), otherwise soft-deleted */
+    /**
+     * Soft-deleted: it leaves the admin list and the catalog. Shops that already have it keep it in their menu, so its
+     * shop type assignments stay then (the menu is filtered by them, see UserMenuItem.findByUserId).
+     */
     static async removeProduct(id) {
         await ready();
         const p = await queryOne('SELECT * FROM catalog_products WHERE id = ? AND deleted_at IS NULL', [id]);
         if (!p) return { deleted: false };
         const shopsUsing = count(await queryOne('SELECT COUNT(*) AS n FROM user_menu_items WHERE menu_item_id = ?', [id]));
-        if (shopsUsing > 0) {
-            await query('UPDATE catalog_products SET is_active = ?, updated_at = ? WHERE id = ?', [bool(false), now(), id]);
-        } else {
-            await query('UPDATE catalog_products SET is_active = ?, deleted_at = ?, updated_at = ? WHERE id = ?', [bool(false), now(), now(), id]);
-            await query('DELETE FROM product_shop_type_assignments WHERE product_id = ?', [id]);
-        }
+        await query('UPDATE catalog_products SET is_active = ?, deleted_at = ?, updated_at = ? WHERE id = ?', [bool(false), now(), now(), id]);
+        if (shopsUsing === 0) await query('DELETE FROM product_shop_type_assignments WHERE product_id = ?', [id]);
         await writeBack(await queryOne('SELECT * FROM catalog_products WHERE id = ?', [id]));
         return { deleted: true, softDeleted: shopsUsing > 0, shopsUsing };
     }
@@ -622,7 +624,12 @@ export default class AdminCatalogV2 {
             )) || [];
             if (found.length !== ids.length) throw fail(400, 'Some products are not in this shop type\'s main category.');
         }
-        const current = new Set(((await query('SELECT product_id FROM product_shop_type_assignments WHERE shop_type_id = ?', [shopTypeId])) || []).map((r) => r.product_id));
+        // deleted products still in some shops' menus keep their assignment (see removeProduct)
+        const current = new Set(((await query(
+            `SELECT a.product_id FROM product_shop_type_assignments a
+             JOIN catalog_products p ON p.id = a.product_id WHERE a.shop_type_id = ? AND p.deleted_at IS NULL`,
+            [shopTypeId]
+        )) || []).map((r) => r.product_id));
         for (const pid of current) {
             if (!ids.includes(pid)) await query('DELETE FROM product_shop_type_assignments WHERE shop_type_id = ? AND product_id = ?', [shopTypeId, pid]);
         }
