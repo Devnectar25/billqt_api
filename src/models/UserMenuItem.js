@@ -2,7 +2,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { query, queryOne, insert, update, isPostgres } from '../config/database.js';
 import { normalizeUnit } from '../utils/units.js';
 import { normalizeGstRate } from '../utils/gst.js';
-import { catalogV2Enabled } from '../config/catalogV2.js';
+import { catalogV2Enabled, ensureCatalogAliases } from '../config/catalogV2.js';
 import { resolveShopType, linkVisibilitySql } from './CatalogV2.js';
 
 // Where a menu row's product comes from. Old catalog: one of five tables (the id says which). Dynamic catalog
@@ -42,10 +42,16 @@ function source(v2) {
                 ${col('barcode', "''")} as barcode,
                 ${col('barcode_type', "'INTERNAL'")} as barcode_type,
                 CASE WHEN mi.user_id IS NOT NULL THEN ${trueLit} ELSE ${col('is_available', trueLit, 'is_active')} END as is_available,
-                ${col('price', '0')} as catalog_price`
+                ${col('price', '0')} as catalog_price,
+                ${v2 ? 'cp.aliases' : 'NULL'} as aliases`
     };
 }
-const sourceNow = async () => source(await catalogV2Enabled());
+// the dynamic catalog's "other names" column is added on first use, before any query reads it
+const sourceNow = async () => {
+    const v2 = await catalogV2Enabled();
+    if (v2) await ensureCatalogAliases();
+    return source(v2);
+};
 
 const UMI_FIELDS = `
                 umi.id,
@@ -91,6 +97,8 @@ export default class UserMenuItem {
         this.unit = normalizeUnit(data.unit);
         // GST % added on top of the selling price (used when the shop has GST turned on)
         this.gst_rate = normalizeGstRate(data.gst_rate);
+        // other names of a catalog product ("Golgappa; Puchka"), for search
+        this.aliases = data.aliases || '';
         this.created_at = data.created_at;
         this.updated_at = data.updated_at;
     }
@@ -138,9 +146,10 @@ export default class UserMenuItem {
             sql += ` AND (
                 LOWER(${src.col('name', "''")}) LIKE LOWER(?) OR 
                 LOWER(${src.col('barcode', "''")}) LIKE LOWER(?) OR 
-                LOWER(${src.col('category', "''")}) LIKE LOWER(?)
+                LOWER(${src.col('category', "''")}) LIKE LOWER(?)${src.v2 ? ` OR
+                LOWER(COALESCE(cp.aliases, '')) LIKE LOWER(?)` : ''}
             )`;
-            params.push(`%${search.trim()}%`, `%${search.trim()}%`, `%${search.trim()}%`);
+            params.push(`%${search.trim()}%`, `%${search.trim()}%`, `%${search.trim()}%`, ...(src.v2 ? [`%${search.trim()}%`] : []));
         }
 
         if (category && category !== 'all' && category !== 'All') {
