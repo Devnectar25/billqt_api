@@ -1,5 +1,5 @@
 import { query, queryOne, isPostgres } from '../config/database.js';
-import { catalogV2Enabled, catalogV2TablesReady, shopTypeColumnReady, linkedCategoriesReady, shopTypeLinksReady, pickGroup } from '../config/catalogV2.js';
+import { catalogV2Enabled, catalogV2TablesReady, shopTypeColumnReady, linkedCategoriesReady, shopTypeLinksReady, pickGroup, ensureCatalogAliases } from '../config/catalogV2.js';
 
 // Reads of the dynamic catalog (docs/multi-business-architecture.md §4). Only used when catalogV2Enabled() says so;
 // models/Catalog.js and models/UserMenuItem.js keep the old SQL otherwise.
@@ -89,15 +89,18 @@ export const cachedShopTypes = () => {
     return typesCache.list;
 };
 
-export const canonicalCode = (code) => {
+// A shop type whose code is exactly the name wins over an old alias: 'hotel' and 'grocery' are shop types of their
+// own now (Hotel with rooms, Grocery), no longer other names for hotel_food and kirana_grocery.
+export const canonicalCode = (code, list = typesCache.list) => {
     const c = String(code || '').trim().toLowerCase();
+    if (Array.isArray(list) && list.some((t) => t.code === c && !t.deleted)) return c;
     return ALIASES[c] || c;
 };
 
 /** shop type for a shop's business_type (its code), falling back to small_business like the old API */
 export async function resolveShopType(code, { fallback = true } = {}) {
     const list = await loadShopTypes();
-    const c = canonicalCode(code);
+    const c = canonicalCode(code, list);
     const live = (t) => !t.deleted;
     return list.find((t) => t.code === c && live(t))
         || (fallback ? list.find((t) => t.code === 'small_business' && live(t)) : null)
@@ -112,9 +115,10 @@ const LEGACY_TYPES = ['small_business', 'kirana_grocery', 'clothing_garments', '
  * `strict`: unknown types give null instead of the small_business default.
  */
 export async function shopTypeFields(raw, { strict = false } = {}) {
-    const wanted = canonicalCode(raw);
+    const v2 = await catalogV2Enabled();
+    const wanted = canonicalCode(raw, v2 ? await loadShopTypes() : null);
     let code = null;
-    if (await catalogV2Enabled()) {
+    if (v2) {
         const st = (await loadShopTypes()).find((t) => t.code === wanted && t.is_active && t.show_at_signup && !t.deleted);
         code = st ? st.code : null;
     } else if (LEGACY_TYPES.includes(wanted)) {
@@ -201,20 +205,21 @@ const dayOf = (v) => {
 export async function catalogForShopType(userId, businessType, search = '', category = 'all') {
     const st = await resolveShopType(businessType);
     if (!st || !st.is_active) return [];
+    await ensureCatalogAliases();
 
     const filters = [];
     const params = [];
     if (search && search.trim()) {
         const q = `%${search.trim()}%`;
-        filters.push('(LOWER(p.name) LIKE LOWER(?) OR LOWER(p.barcode) LIKE LOWER(?) OR LOWER(p.category) LIKE LOWER(?))');
-        params.push(q, q, q);
+        filters.push("(LOWER(p.name) LIKE LOWER(?) OR LOWER(p.barcode) LIKE LOWER(?) OR LOWER(p.category) LIKE LOWER(?) OR LOWER(COALESCE(p.aliases, '')) LIKE LOWER(?))");
+        params.push(q, q, q, q);
     }
     if (category && category !== 'all' && category !== 'All') {
         filters.push('LOWER(p.category) = LOWER(?)');
         params.push(category.trim());
     }
     const extra = filters.length ? ` AND ${filters.join(' AND ')}` : '';
-    const cols = `p.id, p.name, p.price, p.category, p.image_url, p.description, p.barcode, p.barcode_type, p.barcode_active,
+    const cols = `p.id, p.name, p.price, p.category, p.image_url, p.description, p.aliases, p.barcode, p.barcode_type, p.barcode_active,
                   p.product_group_id, p.unit, p.gst_rate, p.created_at, p.updated_at`;
 
     const sql = `
@@ -304,6 +309,7 @@ export async function catalogForShopType(userId, businessType, search = '', cate
             category: r.category || 'General',
             image_url: r.image_url || '',
             description: r.description || '',
+            aliases: r.aliases || '',
             is_available: true,
             barcode: r.barcode || '',
             barcode_type: r.barcode_type || 'INTERNAL',

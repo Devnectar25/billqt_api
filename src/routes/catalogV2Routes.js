@@ -1,3 +1,4 @@
+import { clearUserAuthCache } from '../middleware/auth.js';
 import express from 'express';
 import { adminAuthMiddleware, adminCan } from '../middleware/adminAuth.js';
 import { catalogV2Enabled, catalogV2TablesReady } from '../config/catalogV2.js';
@@ -97,8 +98,11 @@ adminCatalogV2Router.put('/catalog-v2/shop-types/:id', ...admin, async (req, res
 });
 adminCatalogV2Router.delete('/catalog-v2/shop-types/:id', ...admin, async (req, res) => {
     try {
-        const out = await AdminCatalogV2.removeShopType(req.params.id);
-        return out.deleted ? res.json(out) : res.status(404).json({ detail: 'Shop type not found' });
+        // ?move_to=<shop type id>: the shops using it move there first
+        const out = await AdminCatalogV2.removeShopType(req.params.id, { moveTo: req.query?.move_to || req.body?.move_to || '' });
+        if (!out.deleted) return res.status(404).json({ detail: 'Shop type not found' });
+        for (const uid of out.moved_user_ids || []) clearUserAuthCache(uid);
+        return res.json({ deleted: true, moved_shops: out.moved_shops || 0 });
     } catch (err) { return fail(res, err, 'Failed to delete the shop type'); }
 });
 // a shop type's dedicated products, in order: { product_ids: [...] }

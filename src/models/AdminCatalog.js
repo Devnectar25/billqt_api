@@ -1,6 +1,8 @@
 import { v4 as uuidv4 } from 'uuid';
 import { query, queryOne, insert, isPostgres } from '../config/database.js';
-import { mirrorLegacyProduct } from './CatalogV2.js';
+import { mirrorLegacyProduct, loadShopTypes } from './CatalogV2.js';
+import { catalogV2Enabled } from '../config/catalogV2.js';
+import AdminCatalogV2 from './AdminCatalogV2.js';
 
 // The ready-made product catalog, one table per shop category (the category a shop picks when its account is made).
 // This is what shops browse and add from (models/Catalog.js), so the admin edits these same tables.
@@ -56,6 +58,41 @@ const row = (r, type) => ({
 
 const fail = (status, message) => Object.assign(new Error(message), { statusCode: status });
 
+// ---- the dynamic catalog behind the same tabs (CATALOG_V2 on): what each of the four shop types sees there, its own
+// products and its main category's common ones. Same row shape as the old tables, so the admin page works unchanged.
+const useV2 = () => catalogV2Enabled();
+// Any shop type the admin set up has a tab (the four old ones and every type added since: Tea Stall, Biryani Shop...).
+const v2Type = async (type) => {
+    const st = (await loadShopTypes({ fresh: true })).find((t) => t.code === type && !t.deleted);
+    if (!st) throw fail(400, CATALOG_TYPES[type] ? 'This shop type is not in the catalog setup' : 'Unknown shop category');
+    return st;
+};
+// barcode prefix for a product made in a tab: the old four keep theirs, others get one from the code (TS- for tea_stall)
+const prefixFor = (type) => CATALOG_TYPES[type]?.prefix
+    || `${String(type).split('_').map((w) => w[0] || '').join('').toUpperCase().slice(0, 4) || 'CP'}-`;
+const v2Row = (p, type) => ({
+    id: p.id,
+    name: p.name,
+    price: Number(p.price) || 0,
+    category: p.category || 'General',
+    image_url: p.image_url || '',
+    description: p.description || '',
+    is_available: Boolean(p.is_active),
+    barcode: p.barcode || '',
+    barcode_type: p.barcode_type || 'INTERNAL',
+    business_type: type,
+    created_at: p.created_at,
+    updated_at: p.updated_at
+});
+const v2Body = (data) => {
+    const out = {};
+    for (const k of ['name', 'price', 'category', 'image_url', 'description', 'barcode', 'barcode_type']) {
+        if (data[k] !== undefined) out[k] = data[k];
+    }
+    if (data.is_available !== undefined) out.is_active = Boolean(data.is_available);
+    return out;
+};
+
 export default class AdminCatalog {
     static config(type) {
         const cfg = CATALOG_TYPES[type];
@@ -63,8 +100,49 @@ export default class AdminCatalog {
         return cfg;
     }
 
+    /** like config, but with the dynamic catalog on any shop type is a tab (its images go to the shared bucket) */
+    static async configFor(type) {
+        if (CATALOG_TYPES[type]) return CATALOG_TYPES[type];
+        if (!(await useV2())) throw fail(400, 'Unknown shop category');
+        await v2Type(type);
+        return { table: null, bucket: 'menu-item-images', prefix: prefixFor(type) };
+    }
+
+    /**
+     * The admin page's tabs: one per shop type (dynamic catalog on), in the admin's order, with its product count;
+     * the four old categories otherwise.
+     */
+    static async tabs() {
+        if (await useV2()) {
+            const types = (await loadShopTypes({ fresh: true })).filter((t) => !t.deleted && t.is_active !== false);
+            const out = [];
+            for (const st of types) {
+                out.push({
+                    id: st.code,
+                    label: st.name,
+                    icon: st.icon || '🏪',
+                    category: st.category?.code || '',
+                    category_name: st.category?.name || '',
+                    count: (await AdminCatalogV2.listProducts({ shop_type_id: st.id, limit: 1 })).total
+                });
+            }
+            return { dynamic: true, tabs: out };
+        }
+        const counts = await AdminCatalog.counts();
+        const labels = { small_business: ['Cafe, Tea & Snacks', '☕'], kirana_grocery: ['Kirana / Grocery', '🛒'], clothing_garments: ['Cloth & Garments', '👗'], hotel_food: ['Hotel / Restaurant', '🍽️'] };
+        return { dynamic: false, tabs: Object.keys(CATALOG_TYPES).map((id) => ({ id, label: labels[id][0], icon: labels[id][1], category: '', count: counts[id] || 0 })) };
+    }
+
     /** number of products in each category, for the tabs */
     static async counts() {
+        if (await useV2()) {
+            const out = {};
+            for (const type of Object.keys(CATALOG_TYPES)) {
+                const st = await v2Type(type).catch(() => null);
+                out[type] = st ? (await AdminCatalogV2.listProducts({ shop_type_id: st.id, limit: 1 })).total : 0;
+            }
+            return out;
+        }
         await ensureDeletedColumns();
         const out = {};
         for (const [type, { table }] of Object.entries(CATALOG_TYPES)) {
@@ -75,6 +153,31 @@ export default class AdminCatalog {
     }
 
     static async list(type, { search = '', category = 'all', status = 'all', page = 1, limit = 50 } = {}) {
+        if (await useV2()) {
+            const st = await v2Type(type);
+            const safeLimit = Math.min(Math.max(Number.parseInt(limit, 10) || 50, 1), 200);
+            const res = await AdminCatalogV2.listProducts({
+                shop_type_id: st.id, search, text_category: category,
+                status: status === 'active' ? 'active' : status === 'inactive' ? 'hidden' : 'all',
+                page, limit: safeLimit
+            });
+            const cats = await query(
+                `SELECT DISTINCT p.category FROM catalog_products p
+                 WHERE p.deleted_at IS NULL AND p.category IS NOT NULL
+                   AND (EXISTS (SELECT 1 FROM product_shop_type_assignments a WHERE a.product_id = p.id AND a.shop_type_id = ?)
+                        OR (p.scope = 'common' AND p.business_category_id = ?))
+                 ORDER BY p.category`,
+                [st.id, st.business_category_id]
+            ).catch(() => []);
+            return {
+                items: res.items.map((p) => v2Row(p, type)),
+                total: res.total,
+                page: res.page,
+                limit: safeLimit,
+                totalPages: res.pages,
+                categories: (cats || []).map((c) => c.category).filter(Boolean)
+            };
+        }
         await ensureDeletedColumns();
         const { table } = AdminCatalog.config(type);
         let where = ' WHERE deleted_at IS NULL';
@@ -110,6 +213,11 @@ export default class AdminCatalog {
     }
 
     static async find(type, id) {
+        if (await useV2()) {
+            await v2Type(type);
+            const p = await AdminCatalogV2.findProduct(id);
+            return p ? v2Row(p, type) : null;
+        }
         await ensureDeletedColumns();
         const { table } = AdminCatalog.config(type);
         const r = await queryOne(`SELECT ${COLUMNS} FROM ${table} WHERE id = ? AND deleted_at IS NULL`, [id]);
@@ -127,6 +235,26 @@ export default class AdminCatalog {
     }
 
     static async create(type, data) {
+        if (await useV2()) {
+            const st = await v2Type(type);
+            let barcode = String(data.barcode || '').trim();
+            if (!barcode) {
+                // a barcode of its own, as the old tables gave every new item
+                const prefix = prefixFor(type);
+                for (let i = 0; i < 20 && !barcode; i++) {
+                    const code = `${prefix}${String(Date.now() + i).slice(-8)}`;
+                    if (!(await queryOne('SELECT id FROM catalog_products WHERE barcode = ?', [code]))) barcode = code;
+                }
+            }
+            const p = await AdminCatalogV2.saveProduct(null, {
+                ...v2Body({ ...data, barcode, barcode_type: data.barcode_type || (data.barcode ? 'EAN' : 'INTERNAL') }),
+                is_active: data.is_available !== false,
+                business_category_id: st.business_category_id,
+                scope: 'dedicated',
+                shop_type_ids: [st.id]
+            });
+            return v2Row(p, type);
+        }
         const { table } = AdminCatalog.config(type);
         const same = await queryOne(`SELECT id FROM ${table} WHERE LOWER(TRIM(name)) = LOWER(TRIM(?))`, [data.name]);
         if (same) throw fail(400, `Item with name "${data.name}" already exists in this category.`);
@@ -158,6 +286,11 @@ export default class AdminCatalog {
     }
 
     static async update(type, id, data) {
+        if (await useV2()) {
+            await v2Type(type);
+            const p = await AdminCatalogV2.saveProduct(id, v2Body(data));
+            return p ? v2Row(p, type) : null;
+        }
         const { table } = AdminCatalog.config(type);
         const existing = await AdminCatalog.find(type, id);
         if (!existing) return null;
@@ -186,6 +319,10 @@ export default class AdminCatalog {
      * from the catalog then; otherwise it is deleted.
      */
     static async remove(type, id) {
+        if (await useV2()) {
+            await v2Type(type);
+            return AdminCatalogV2.removeProduct(id);
+        }
         const { table } = AdminCatalog.config(type);
         const existing = await AdminCatalog.find(type, id);
         if (!existing) return { deleted: false };

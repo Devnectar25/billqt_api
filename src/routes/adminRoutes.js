@@ -19,6 +19,7 @@ import { foldPaymentRows } from '../utils/paymentModes.js';
 import { getJwtSecret, getAdminCookieOptions, adminLoginLimiter } from '../config/security.js';
 import { processUploadImage, sanitizeAssetUrl } from '../utils/imageUpload.js';
 import { mirrorLegacyProduct } from '../models/CatalogV2.js';
+import { normalizePhone, phoneToEmail, phoneFromEmail, isPhoneEmail } from '../utils/phone.js';
 
 const router = express.Router();
 
@@ -1111,10 +1112,53 @@ router.get('/users/:id/shop', adminAuthMiddleware, superAdminOnly, async (req, r
 // Saves shop details for the user, with exactly the checks the owner's own Shop settings use (shopController.updateShop)
 router.put('/users/:id/shop', adminAuthMiddleware, superAdminOnly, async (req, res, next) => {
     try {
-        const rows = await query('SELECT id, name, username FROM users WHERE id = ? LIMIT 1', [req.params.id]);
+        const rows = await query('SELECT id, name, username, email, phone FROM users WHERE id = ? LIMIT 1', [req.params.id]);
         const owner = rows && rows[0];
         if (!owner) return res.status(404).json({ detail: 'User not found' });
+
+        // An account that signs in with its mobile number: a new number typed here becomes the login number too, so
+        // the admin list shows one number and the owner signs in with the one the admin saved.
+        const oldLogin = normalizePhone(owner.phone) || phoneFromEmail(owner.email);
+        const newLogin = normalizePhone(req.body?.phone);
+        const moveLogin = Boolean(oldLogin && newLogin && newLogin !== oldLogin);
+        if (moveLogin) {
+            const taken = await queryOne(
+                'SELECT id FROM users WHERE id <> ? AND (phone = ? OR phone = ? OR LOWER(email) = ?) LIMIT 1',
+                [owner.id, newLogin, `91${newLogin}`, phoneToEmail(newLogin)]
+            );
+            if (taken) return res.status(409).json({ detail: `${newLogin} is already the login number of another account` });
+        }
+
         console.log(`🛠️ Super admin ${req.admin?.email || req.admin?.id || ''} updated the shop of user ${owner.id}`);
+        // the login moves only once the shop details are saved (updateShop answers 4xx on bad input)
+        const send = res.json.bind(res);
+        res.json = async (body) => {
+            if (moveLogin && res.statusCode < 400) {
+                try {
+                    const oldEmail = String(owner.email || '').toLowerCase();
+                    const email = isPhoneEmail(oldEmail) ? phoneToEmail(newLogin) : owner.email;
+                    const tx = await beginTransaction();
+                    try {
+                        await tx.query('UPDATE users SET phone = ?, email = ?, updated_at = ? WHERE id = ?', [newLogin, email, new Date().toISOString(), owner.id]);
+                        // staff invites are matched by the account's email
+                        if (email !== owner.email) await tx.query('UPDATE shop_staff SET email = ? WHERE LOWER(email) = ?', [email, oldEmail]);
+                        await tx.commit();
+                    } catch (err) {
+                        await tx.rollback();
+                        throw err;
+                    } finally {
+                        tx.release();
+                    }
+                    clearUserAuthCache(owner.id);
+                    clearStaffCache(owner.id);
+                    console.log(`📱 Login number of user ${owner.id} changed from ${oldLogin} to ${newLogin}`);
+                } catch (err) {
+                    res.json = send;
+                    return res.status(500).json({ detail: 'The shop was saved, but the login number could not be changed. Try again.' });
+                }
+            }
+            return send(body);
+        };
         // updateShop works on req.user's shop: hand it the owner (only body and user are read)
         return updateShop({ body: req.body || {}, user: { id: owner.id, name: owner.name, username: owner.username } }, res, next);
     } catch (err) {
@@ -1403,6 +1447,13 @@ router.get('/catalog/counts', adminAuthMiddleware, adminCan('menu'), async (req,
     } catch (err) { return catalogError(res, err, 'Failed to count catalog items'); }
 });
 
+// the tabs of the admin's product catalog page: every shop type with its product count (before /catalog/:type)
+router.get('/catalog/tabs', adminAuthMiddleware, adminCan('menu'), async (req, res) => {
+    try {
+        return res.json(await AdminCatalog.tabs());
+    } catch (err) { return catalogError(res, err, 'Failed to load catalog tabs'); }
+});
+
 router.get('/catalog/:type', adminAuthMiddleware, adminCan('menu'), async (req, res) => {
     try {
         const { search = '', category = 'all', status = 'all', page = 1, limit = 50 } = req.query;
@@ -1412,7 +1463,7 @@ router.get('/catalog/:type', adminAuthMiddleware, adminCan('menu'), async (req, 
 
 router.post('/catalog/:type', adminAuthMiddleware, adminCan('menu'), async (req, res) => {
     try {
-        const cfg = AdminCatalog.config(req.params.type);
+        const cfg = await AdminCatalog.configFor(req.params.type);
         const input = catalogInput(req.body || {});
         if (input.error) return res.status(400).json({ detail: input.error });
         if (req.body?.image_url) {
@@ -1430,7 +1481,7 @@ router.post('/catalog/:type', adminAuthMiddleware, adminCan('menu'), async (req,
 
 router.put('/catalog/:type/:id', adminAuthMiddleware, adminCan('menu'), async (req, res) => {
     try {
-        const cfg = AdminCatalog.config(req.params.type);
+        const cfg = await AdminCatalog.configFor(req.params.type);
         const input = catalogInput(req.body || {}, { partial: true });
         if (input.error) return res.status(400).json({ detail: input.error });
         if (req.body?.image_url !== undefined) {

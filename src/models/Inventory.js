@@ -13,7 +13,7 @@ export const isInventoryType = (type) => {
     if (process.env.CATALOG_V2 === '1') {
         const cached = cachedShopTypes();
         if (!cached) loadShopTypes().catch(() => null); // warms up for the next call; the name check covers this one
-        const st = (cached || []).find((s) => s.code === canonicalCode(t));
+        const st = (cached || []).find((s) => s.code === canonicalCode(t, cached));
         if (st) return st.features.inventory;
     }
     return INVENTORY_TYPES.includes(t) || t.includes('kirana') || t.includes('grocery') || t.includes('cloth') || t.includes('garment');

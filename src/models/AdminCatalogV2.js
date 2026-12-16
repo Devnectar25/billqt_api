@@ -1,6 +1,6 @@
 import { v4 as uuidv4 } from 'uuid';
 import { query, queryOne, isPostgres } from '../config/database.js';
-import { catalogV2TablesReady, shopTypeLinksReady, pickGroup } from '../config/catalogV2.js';
+import { catalogV2TablesReady, shopTypeLinksReady, pickGroup, ensureCatalogAliases, cleanAliases } from '../config/catalogV2.js';
 import { loadShopTypes, clearShopTypesCache, productGroupsFor } from './CatalogV2.js';
 
 // Admin side of the dynamic catalog (docs/multi-business-architecture.md §6): business categories, shop types, product
@@ -38,6 +38,7 @@ async function ready() {
     if (!(await catalogV2TablesReady())) {
         throw fail(409, 'The dynamic catalog is not set up yet. Run `npm run catalog:migrate` on the API first.');
     }
+    await ensureCatalogAliases();
 }
 
 const categoryRow = (r) => ({
@@ -58,6 +59,7 @@ const productRow = (r, assignments = []) => ({
     name: r.name,
     name_i18n: parseJson(r.name_i18n, {}),
     description: r.description || '',
+    aliases: r.aliases || '',
     brand: r.brand || '',
     price: Number(r.price) || 0,
     unit: r.unit || null,
@@ -274,22 +276,32 @@ export default class AdminCatalogV2 {
         }
     }
 
-    /** soft delete, only when no shop uses the type (otherwise it can only be switched off) */
-    static async removeShopType(id) {
+    /**
+     * soft delete. When shops use the type, moveTo (another shop type's id) is required: those shops are moved to it
+     * first (their menus, bills and settings stay as they are). Returns the moved shops' owner ids.
+     */
+    static async removeShopType(id, { moveTo = '' } = {}) {
         await ready();
         const st = await queryOne('SELECT * FROM shop_types WHERE id = ? AND deleted_at IS NULL', [id]);
         if (!st) return { deleted: false };
-        const used = count(await queryOne(
-            'SELECT COUNT(*) AS n FROM shops WHERE shop_type_id = ? OR (shop_type_id IS NULL AND LOWER(business_type) = ?)',
-            [id, st.code]
-        ));
+        const usedWhere = 'shop_type_id = ? OR LOWER(business_type) = ?';
+        const used = count(await queryOne(`SELECT COUNT(*) AS n FROM shops WHERE ${usedWhere}`, [id, st.code]));
+        let moved = [];
         if (used > 0) {
-            throw fail(409, `${used} shop${used === 1 ? ' uses' : 's use'} this shop type. Switch it off instead (it then disappears from sign-up and the catalog, and those shops keep working).`);
+            const targetId = text(moveTo, 64);
+            if (!targetId) {
+                throw fail(409, `${used} shop${used === 1 ? ' uses' : 's use'} this shop type. Choose the shop type to move ${used === 1 ? 'it' : 'them'} to, or switch it off instead.`);
+            }
+            if (targetId === id) throw fail(400, 'Choose a different shop type to move the shops to.');
+            const target = await queryOne('SELECT * FROM shop_types WHERE id = ? AND deleted_at IS NULL', [targetId]);
+            if (!target) throw fail(400, 'The shop type to move the shops to no longer exists.');
+            moved = (await query(`SELECT user_id FROM shops WHERE ${usedWhere}`, [id, st.code])).map((r) => r.user_id).filter(Boolean);
+            await query(`UPDATE shops SET shop_type_id = ?, business_type = ? WHERE ${usedWhere}`, [target.id, target.code, id, st.code]);
         }
         await query('UPDATE shop_types SET deleted_at = ?, is_active = ?, show_at_signup = ?, updated_at = ? WHERE id = ?', [now(), bool(false), bool(false), now(), id]);
         await query('DELETE FROM product_shop_type_assignments WHERE shop_type_id = ?', [id]);
         clearShopTypesCache();
-        return { deleted: true };
+        return { deleted: true, moved_shops: moved.length, moved_user_ids: moved };
     }
 
     // ------------------------------------------------------------ product groups (per shop type)
@@ -352,7 +364,7 @@ export default class AdminCatalogV2 {
 
     // ------------------------------------------------------------ products
 
-    static async listProducts({ category_id = '', exclude_category_id = '', shop_type_id = '', scope = 'all', search = '', status = 'all', page = 1, limit = 50 } = {}) {
+    static async listProducts({ category_id = '', exclude_category_id = '', shop_type_id = '', scope = 'all', search = '', status = 'all', text_category = '', page = 1, limit = 50 } = {}) {
         await ready();
         const where = ['p.deleted_at IS NULL'];
         const params = [];
@@ -366,12 +378,13 @@ export default class AdminCatalogV2 {
             params.push(shop_type_id, shop_type_id);
         }
         if (scope === 'common' || scope === 'dedicated') { where.push('p.scope = ?'); params.push(scope); }
+        if (text_category && text_category !== 'all') { where.push('LOWER(p.category) = LOWER(?)'); params.push(String(text_category).trim()); }
         if (status === 'active') where.push('p.is_active');
         if (status === 'hidden') where.push('NOT p.is_active');
         if (String(search).trim()) {
             const q = `%${String(search).trim()}%`;
-            where.push('(LOWER(p.name) LIKE LOWER(?) OR LOWER(p.category) LIKE LOWER(?) OR LOWER(p.barcode) LIKE LOWER(?))');
-            params.push(q, q, q);
+            where.push("(LOWER(p.name) LIKE LOWER(?) OR LOWER(p.category) LIKE LOWER(?) OR LOWER(p.barcode) LIKE LOWER(?) OR LOWER(COALESCE(p.aliases, '')) LIKE LOWER(?))");
+            params.push(q, q, q, q);
         }
         const size = Math.min(200, Math.max(1, intOr(limit, 50)));
         const pageNo = Math.max(1, intOr(page, 1));
@@ -490,6 +503,7 @@ export default class AdminCatalogV2 {
             name,
             name_i18n: json(body.name_i18n !== undefined ? i18n(body.name_i18n) : parseJson(existing?.name_i18n, {})),
             description: body.description !== undefined ? text(body.description, 500) : existing?.description || '',
+            aliases: body.aliases !== undefined ? cleanAliases(body.aliases) : existing?.aliases || '',
             brand: body.brand !== undefined ? text(body.brand, 80) || null : existing?.brand || null,
             price: Math.round(price * 100) / 100,
             unit: body.unit !== undefined ? text(body.unit, 12) || null : existing?.unit || null,
@@ -754,6 +768,7 @@ export default class AdminCatalogV2 {
                         scope: rawScope ? rowScope : existing.scope,
                         category: raw.category !== undefined && String(raw.category).trim() ? raw.category : undefined,
                         description: raw.description !== undefined ? raw.description : undefined,
+                        aliases: raw.aliases !== undefined ? raw.aliases : undefined,
                         barcode: barcode !== null ? barcode : undefined,
                         unit: raw.unit !== undefined ? raw.unit : undefined,
                         gst_rate: raw.gst_rate !== undefined ? raw.gst_rate : undefined,
@@ -775,6 +790,7 @@ export default class AdminCatalogV2 {
                     price: priceNum,
                     category: raw.category !== undefined && String(raw.category).trim() ? raw.category : 'General',
                     description: raw.description || '',
+                    aliases: raw.aliases || '',
                     barcode: barcode || '',
                     unit: raw.unit || '',
                     gst_rate: raw.gst_rate === '' || raw.gst_rate === undefined ? null : raw.gst_rate,

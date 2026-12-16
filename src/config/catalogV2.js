@@ -52,6 +52,44 @@ export const linkedCategoriesReady = () => migrationApplied('2026_12_v2_005_link
 /** shop_type_links exists (migration 006): categories and shop types a shop type also shows */
 export const shopTypeLinksReady = () => migrationApplied('2026_12_v2_006_shop_type_links');
 
+/**
+ * catalog_products.aliases: the other names a product goes by ("Golgappa; Puchka" for Pani Puri), searched like the
+ * name. Added on first use (a nullable column, safe to add while the app runs); memoised so it runs once per process.
+ */
+let aliasesColumn = null;
+export function ensureCatalogAliases() {
+    if (!aliasesColumn) {
+        aliasesColumn = (async () => {
+            if (isPostgres()) {
+                await query('ALTER TABLE catalog_products ADD COLUMN IF NOT EXISTS aliases TEXT');
+                return;
+            }
+            try {
+                await query('ALTER TABLE catalog_products ADD COLUMN aliases TEXT');
+            } catch (err) {
+                if (!/duplicate column/i.test(err?.message || '')) throw err;
+            }
+        })().catch((err) => {
+            aliasesColumn = null;
+            throw err;
+        });
+    }
+    return aliasesColumn;
+}
+
+/** "Golgappa;puchka , Golgappa" -> "Golgappa; puchka": split on ; , or new lines, trimmed, no repeats, max 500 chars */
+export function cleanAliases(raw) {
+    const seen = new Set();
+    const out = [];
+    for (const part of String(raw ?? '').split(/[;,\n]+/)) {
+        const v = part.trim().replace(/\s+/g, ' ').slice(0, 80);
+        if (!v || seen.has(v.toLowerCase())) continue;
+        seen.add(v.toLowerCase());
+        out.push(v);
+    }
+    return out.join('; ').slice(0, 500);
+}
+
 export const resetCatalogV2Cache = () => {
     readyCache = { at: 0, ok: false };
     appliedCache = new Map();
