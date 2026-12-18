@@ -52,6 +52,18 @@ export const resetTable = async (req, res, next) => {
     }
 };
 
+/** POST /restaurant/tables/:id/cleaning  { ready: false } after the room or table was used, { ready: true } once cleaned */
+export const setTableCleaning = async (req, res, next) => {
+    try {
+        const ready = req.body?.ready === true || req.body?.ready === 'true' || req.body?.ready === 1;
+        const table = await RestaurantTable.setCleaning(req.user.id, req.params.id, ready);
+        if (!table) return res.status(404).json({ detail: 'Table not found' });
+        res.json({ success: true, table });
+    } catch (err) {
+        next(err);
+    }
+};
+
 export const resetAllTables = async (req, res, next) => {
     try {
         const tables = await RestaurantTable.resetAllTables(req.user.id);

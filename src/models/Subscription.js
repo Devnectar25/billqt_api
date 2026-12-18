@@ -15,18 +15,20 @@ class Subscription {
     plan_id = null,
     plan_type = 'print',
     duration_months = 0,
-    expires_at = null
-  }) {
+    expires_at = null,
+    start_date = null
+  }, run = query) {
+    // run: the query function to use (a transaction's, when the purchase is recorded in one)
     const id = `sub_${uuidv4().replace(/-/g, '').substring(0, 16)}`;
     
     // Resolve user_id against existing users table if possible
     let validUserId = null;
     if (user_id && user_id !== 'guest') {
-      const check = await query('SELECT id FROM users WHERE id = ? LIMIT 1', [user_id]).catch(() => []);
+      const check = await run('SELECT id FROM users WHERE id = ? LIMIT 1', [user_id]).catch(() => []);
       if (check && check.length > 0) validUserId = check[0].id;
     }
     if (!validUserId && user_email) {
-      const checkEmail = await query('SELECT id FROM users WHERE LOWER(email) = ? LIMIT 1', [user_email.toLowerCase().trim()]).catch(() => []);
+      const checkEmail = await run('SELECT id FROM users WHERE LOWER(email) = ? LIMIT 1', [user_email.toLowerCase().trim()]).catch(() => []);
       if (checkEmail && checkEmail.length > 0) validUserId = checkEmail[0].id;
     }
 
@@ -37,7 +39,7 @@ class Subscription {
       const now = new Date();
       let baseDate = now;
       if (validUserId) {
-        const existing = await query(
+        const existing = await run(
           `SELECT expires_at FROM subscriptions WHERE user_id = ? AND expires_at > CURRENT_TIMESTAMP ORDER BY expires_at DESC LIMIT 1`,
           [validUserId]
         ).catch(() => []);
@@ -54,8 +56,8 @@ class Subscription {
     const sql = `
       INSERT INTO subscriptions (
         id, user_id, user_name, user_email, plan_name, amount, prints_count,
-        payment_id, payment_status, plan_id, plan_type, duration_months, expires_at, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        payment_id, payment_status, plan_id, plan_type, duration_months, expires_at, created_at${start_date ? ', start_date' : ''}
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP${start_date ? ', ?' : ''})
     `;
     const params = [
       id,
@@ -70,10 +72,13 @@ class Subscription {
       plan_id || null,
       plan_type || 'print',
       parseInt(duration_months || 0),
-      calculatedExpiresAt || null
+      calculatedExpiresAt || null,
+      // when this record's time begins (a renewal: when the plan it extends ends); otherwise the column's default, now
+      ...(start_date ? [start_date] : [])
     ];
-    await query(sql, params);
-    return this.findById(id);
+    await run(sql, params);
+    const [row] = (await run('SELECT * FROM subscriptions WHERE id = ?', [id])) || [];
+    return row || null;
   }
 
   static async findById(id) {

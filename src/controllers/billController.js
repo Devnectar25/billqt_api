@@ -284,6 +284,9 @@ export const createBill = async (req, res, next) => {
         if (khataCustomer && responseData.id) {
             await putBillOnKhata(req, khataCustomer, responseData);
             responseData.khata_customer = { id: khataCustomer.id, name: khataCustomer.name };
+        } else if (orderTable && responseData.id && req.body?.khata_customer_id === null) {
+            // a room / table order saved again with another payment (it may have been on a khata before)
+            await Khata.unlinkBill(req.user.id, responseData.id).catch((e) => console.warn('⚠️ Khata entry for bill:', e.message));
         }
         if (orderTable) responseData.table_linked = true;
         if (!is_saved) {
@@ -715,6 +718,22 @@ export const markBillAsPrinted = async (req, res, next) => {
         }
 
         res.json({ message: 'Bill marked as printed', success: true, id, table_number: tableNum });
+    } catch (err) {
+        next(err);
+    }
+};
+
+// "Payment collected?" after a bill printed: Cash, UPI or Card when it was paid, Credit (shown as Pending) when not yet
+const COLLECT_MODES = { cash: 'Cash', upi: 'UPI', card: 'Card', credit: 'Credit' };
+export const setBillPayment = async (req, res, next) => {
+    try {
+        const { id } = req.params;
+        const mode = COLLECT_MODES[String(req.body?.payment_mode || '').trim().toLowerCase()];
+        if (!mode) return res.status(400).json({ detail: 'payment_mode must be Cash, UPI, Card or Credit' });
+        const bill = await Bill.findByIdAndUser(id, req.user.id);
+        if (!bill) return res.status(404).json({ detail: 'Bill not found' });
+        await Bill.setPaymentMode(id, req.user.id, mode);
+        res.json({ success: true, id, payment_mode: mode });
     } catch (err) {
         next(err);
     }
