@@ -1,7 +1,7 @@
 import express from 'express';
 import { authMiddleware } from '../middleware/auth.js';
 import { requirePlan, requireFeature } from '../utils/planEntitlements.js';
-import { getTables, updateTable, resetTable, resetAllTables, releaseOldTables, setupTables } from '../controllers/restaurantTableController.js';
+import { getTables, updateTable, resetTable, resetAllTables, releaseOldTables, setupTables, setTableCleaning } from '../controllers/restaurantTableController.js';
 
 const router = express.Router();
 
@@ -23,6 +23,8 @@ router.post('/release-old', releaseOldTables);
 router.post('/tables/release-old', releaseOldTables);
 
 router.post('/reset/:id', resetTable);
+router.post('/:id/cleaning', setTableCleaning);
+router.post('/tables/:id/cleaning', setTableCleaning);
 router.post('/tables/reset/:id', resetTable);
 
 router.post('/setup', setupTables);

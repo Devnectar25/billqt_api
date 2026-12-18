@@ -67,7 +67,49 @@ export const verifyPayment = async (paymentId, expectedRupees, expectedOrderId =
     if (Number(payment.amount) < Math.round(expectedRupees * 100)) {
         return { ok: false, code: 'AMOUNT_TOO_LOW', detail: 'The amount paid does not cover this pack.' };
     }
-    return { ok: true, amountPaise: Number(payment.amount) };
+    return { ok: true, amountPaise: Number(payment.amount), payment };
+};
+
+const authHeader = () => `Basic ${Buffer.from(`${process.env.RAZORPAY_KEY_ID}:${process.env.RAZORPAY_KEY_SECRET}`).toString('base64')}`;
+
+// The order a payment was made for, as Razorpay has it (createOrder put the account and the plan in its notes).
+// { ok: true, order } or { ok: false, code, detail }
+export const fetchOrder = async (orderId) => {
+    if (!paymentsConfigured()) return { ok: false, code: 'NOT_CONFIGURED', detail: 'Payment verification is not configured on the server.' };
+    if (!/^order_[A-Za-z0-9]+$/.test(String(orderId || ''))) return { ok: false, code: 'NO_ORDER', detail: 'This payment was not made for a BillQT order.' };
+    let res;
+    try {
+        res = await fetch(`${apiBase()}/orders/${orderId}`, { headers: { Authorization: authHeader() }, signal: AbortSignal.timeout(10000) });
+    } catch (_) {
+        return { ok: false, code: 'GATEWAY_UNREACHABLE', detail: 'Could not reach the payment gateway to confirm the payment. Please try again.' };
+    }
+    const order = await res.json().catch(() => null);
+    if (!res.ok || !order?.id) return { ok: false, code: 'NOT_FOUND', detail: 'The order for this payment could not be found.' };
+    return { ok: true, order };
+};
+
+// Takes the money of a payment that is only authorized (held on the card), so a plan is never given for money that
+// Razorpay would hand back later. A payment captured meanwhile (auto-capture) counts as done.
+// { ok: true } or { ok: false, code, detail }
+export const capturePayment = async (paymentId, amountPaise) => {
+    if (!paymentsConfigured()) return { ok: false, code: 'NOT_CONFIGURED', detail: 'Payment verification is not configured on the server.' };
+    try {
+        const res = await fetch(`${apiBase()}/payments/${paymentId}/capture`, {
+            method: 'POST',
+            headers: { Authorization: authHeader(), 'Content-Type': 'application/json' },
+            body: JSON.stringify({ amount: Number(amountPaise), currency: 'INR' }),
+            signal: AbortSignal.timeout(15000)
+        });
+        const body = await res.json().catch(() => null);
+        if (res.ok && body?.status === 'captured') return { ok: true };
+        const again = await fetch(`${apiBase()}/payments/${paymentId}`, { headers: { Authorization: authHeader() }, signal: AbortSignal.timeout(10000) });
+        const now = await again.json().catch(() => null);
+        if (again.ok && now?.status === 'captured') return { ok: true };
+        console.error('❌ Razorpay did not capture an authorized payment:', paymentId, res.status, JSON.stringify(body)?.slice(0, 200));
+        return { ok: false, code: 'NOT_CAPTURED', detail: 'Your payment is still being processed by the bank. Please try again in a minute.' };
+    } catch (_) {
+        return { ok: false, code: 'GATEWAY_UNREACHABLE', detail: 'Could not reach the payment gateway to confirm the payment. Please try again.' };
+    }
 };
 
 export const verifyRazorpaySignature = (orderId, paymentId, signature) => {

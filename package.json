@@ -23,6 +23,7 @@
     "firebase-admin": "^14.5.1",
     "helmet": "^7.1.0",
     "jsonwebtoken": "^9.0.2",
+    "nodemailer": "^6.10.1",
     "pg": "^8.23.0",
     "sqlite3": "^6.0.1",
     "uuid": "^9.0.1"

@@ -2,13 +2,13 @@ import Subscription from '../models/Subscription.js';
 import PrintLedger, { cleanPrintId } from '../models/PrintLedger.js';
 import { v4 as uuidv4 } from 'uuid';
 import PrintLock, { billKey, cleanHolder } from '../models/PrintLock.js';
-import { query } from '../config/database.js';
+import { query, isPostgres, beginTransaction } from '../config/database.js';
 import { PRICING_ENABLED } from '../utils/features.js';
 import { PLANS_ENABLED, TIERS, getEntitlements, clearEntitlementsCache } from '../utils/planEntitlements.js';
 import Shop from '../models/Shop.js';
 import { resolveShopType } from '../models/CatalogV2.js';
 import { priceForPrints, MIN_PRINTS, MAX_PRINTS } from '../utils/pricing.js';
-import { verifyPayment, verifyRazorpaySignature, paymentsConfigured, unverifiedPaymentsAllowed, createOrder } from '../utils/razorpay.js';
+import { verifyPayment, verifyRazorpaySignature, paymentsConfigured, unverifiedPaymentsAllowed, createOrder, fetchOrder, capturePayment } from '../utils/razorpay.js';
 
 /**
  * Authoritative server-side plan and price resolver.
@@ -94,19 +94,62 @@ const planNotForShop = async (userId, planRow) => {
   return `${planRow.name} is only for token-based shops (tea stalls, cafes, snack counters). Please choose another plan.`;
 };
 
-// A yearly plan runs a calendar year (or its months). The same plan again extends the one running; a different plan
-// starts today (an upgrade does not wait for the smaller plan to end).
-const tierPlanExpiry = async (userId, planId, months) => {
-  const rows = await query(
-    `SELECT expires_at FROM subscriptions WHERE user_id = ? AND plan_id = ? AND (payment_status = 'completed' OR payment_status IS NULL)
-       AND expires_at > CURRENT_TIMESTAMP ORDER BY expires_at DESC LIMIT 1`,
-    [userId, planId]
-  ).catch(() => []);
-  const base = rows?.[0]?.expires_at ? new Date(rows[0].expires_at) : new Date();
-  const end = new Date(base.getTime());
-  end.setMonth(end.getMonth() + (Number(months) || 12));
-  return end.toISOString();
+// n calendar months after a moment, in UTC, the same server everywhere. A day the target month does not have becomes
+// its last day (31 Jan + 1 month = 28/29 Feb; 29 Feb 2028 + 12 months = 28 Feb 2029), never a day in the month after.
+export const addMonthsUTC = (from, months) => {
+  const d = new Date(from);
+  const total = d.getUTCMonth() + Number(months);
+  const year = d.getUTCFullYear() + Math.floor(total / 12);
+  const month = ((total % 12) + 12) % 12;
+  const lastDay = new Date(Date.UTC(year, month + 1, 0)).getUTCDate();
+  return new Date(Date.UTC(year, month, Math.min(d.getUTCDate(), lastDay), d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(), d.getUTCMilliseconds()));
 };
+
+// A yearly plan runs a calendar year (or its months). The same plan again extends the one running: the new record starts
+// when the running one ends. A different plan starts today (an upgrade does not wait for the smaller plan to end).
+// run: the query function (a transaction's, when the purchase runs in one). Returns { start_date, expires_at }.
+const tierPlanExpiry = async (userId, planId, months, run = query) => {
+  const rows = (await run(
+    `SELECT expires_at FROM subscriptions WHERE user_id = ? AND plan_id = ? AND (payment_status = 'completed' OR payment_status IS NULL)
+       AND expires_at IS NOT NULL`,
+    [userId, planId]
+  )) || [];
+  const now = Date.now();
+  const latest = rows.map((r) => new Date(r.expires_at).getTime()).filter((t) => Number.isFinite(t) && t > now).sort((a, b) => b - a)[0];
+  const start = new Date(latest || now);
+  return { start_date: start.toISOString(), expires_at: addMonthsUTC(start, Number(months) || 12).toISOString() };
+};
+
+// Purchases of one account are recorded one after the other, so two payments at the same moment cannot both extend
+// from the same end date. In this server: a queue per account. Across servers (Postgres): the account's row is locked
+// for the length of the purchase's transaction (as PrintLock does).
+const purchaseQueues = new Map();
+const oneAtATime = (key, fn) => {
+  const run = (purchaseQueues.get(key) || Promise.resolve()).then(fn, fn);
+  const tail = run.catch(() => {});
+  purchaseQueues.set(key, tail);
+  tail.then(() => { if (purchaseQueues.get(key) === tail) purchaseQueues.delete(key); });
+  return run;
+};
+const recordPurchase = (userId, data, tier) => oneAtATime(String(userId), async () => {
+  if (!isPostgres()) {
+    const dates = tier ? await tierPlanExpiry(userId, data.plan_id, data.duration_months) : {};
+    return Subscription.create({ ...data, ...dates });
+  }
+  const tx = await beginTransaction();
+  try {
+    await tx.query('UPDATE users SET prints_used = COALESCE(prints_used, 0) WHERE id = ?', [userId]);
+    const dates = tier ? await tierPlanExpiry(userId, data.plan_id, data.duration_months, tx.query) : {};
+    const row = await Subscription.create({ ...data, ...dates }, tx.query);
+    await tx.commit();
+    return row;
+  } catch (err) {
+    await tx.rollback();
+    throw err;
+  } finally {
+    tx.release();
+  }
+});
 
 // Step 1 of paying from the phone app: the server decides the price and opens a Razorpay order for it.
 export const createPaymentOrder = async (req, res, next) => {
@@ -128,7 +171,9 @@ export const createPaymentOrder = async (req, res, next) => {
       return res.status(503).json({ detail: 'Payment verification is not configured on the server.', code: 'NOT_CONFIGURED' });
     }
     const receipt = `slp_${Date.now().toString(36)}_${String(req.user.id).replace(/-/g, '').slice(0, 10)}`;
-    const made = await createOrder(price, receipt, { user_id: String(req.user.id), prints: String(prints || 0), plan_name: String(planName || '').slice(0, 60) });
+    const made = await createOrder(price, receipt, {
+      user_id: String(req.user.id), plan_id: String(resolved.planId || ''), prints: String(prints || 0), plan_name: String(planName || '').slice(0, 60)
+    });
     if (!made.ok) {
       return res.status(502).json({ detail: made.detail, code: made.code });
     }
@@ -191,23 +236,56 @@ export const createSubscription = async (req, res, next) => {
     if (unverifiedPaymentsAllowed() && !paymentsConfigured()) {
       console.warn('⚠️ ALLOW_UNVERIFIED_PAYMENTS is on: recording a payment without checking it with Razorpay (development only)');
     } else {
-      // A payment from the phone app's own screen comes with the order it was made for
+      // A payment from the app's checkout comes with the order it was made for
       const orderId = /^order_[A-Za-z0-9]+$/.test(String(req.body.order_id || '')) ? String(req.body.order_id) : null;
       const signature = req.body?.razorpay_signature ? String(req.body.razorpay_signature).trim() : '';
+      // The checkout's signature is only a first look: a payment is never accepted or refused on it alone. What decides
+      // is what Razorpay itself says below (paid, amount, order) and whose order it was.
       if (orderId && signature && paymentsConfigured() && !verifyRazorpaySignature(orderId, paymentId, signature)) {
-        return res.status(402).json({ detail: 'Payment signature mismatch.', code: 'BAD_SIGNATURE' });
+        console.warn('⚠️ Razorpay signature did not match; checking the payment with Razorpay directly:', {
+          paymentId, orderId, signatureLength: signature.length, signatureIsHex: /^[0-9a-f]+$/i.test(signature),
+          keyMode: String(process.env.RAZORPAY_KEY_ID || '').startsWith('rzp_live_') ? 'live' : 'test'
+        });
       }
+      const gatewayStatus = (code) => (code === 'NOT_CONFIGURED' ? 503 : code === 'GATEWAY_UNREACHABLE' ? 502 : 402);
       const check = await verifyPayment(paymentId, price, orderId);
       if (!check.ok) {
-        const status = check.code === 'NOT_CONFIGURED' ? 503 : check.code === 'GATEWAY_UNREACHABLE' ? 502 : 402;
         if (check.code === 'NOT_CONFIGURED') console.error('❌ RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET are not set: refusing to grant prints for an unverified payment');
-        return res.status(status).json({ detail: check.detail, code: check.code });
+        return res.status(gatewayStatus(check.code)).json({ detail: check.detail, code: check.code });
+      }
+      // The payment must have been made for an order this server opened, for this account and for this plan
+      const made = await fetchOrder(check.payment?.order_id);
+      if (!made.ok) {
+        if (made.code === 'NO_ORDER') {
+          console.warn('⚠️ Refused a payment without a BillQT order:', { paymentId, userId: req.user.id });
+          return res.status(402).json({
+            detail: `This payment is not linked to a BillQT order, so it cannot be added automatically. Please contact support with payment id ${paymentId}.`,
+            code: 'NO_ORDER'
+          });
+        }
+        return res.status(gatewayStatus(made.code)).json({ detail: made.detail, code: made.code });
+      }
+      const notes = made.order.notes || {};
+      if (String(notes.user_id || '') !== String(req.user.id)) {
+        console.warn('⚠️ Refused a payment claimed by another account:', { paymentId, orderId: made.order.id, userId: req.user.id });
+        return res.status(403).json({ detail: 'This payment was made from another account.', code: 'PAYMENT_NOT_YOURS' });
+      }
+      const samePlan = notes.plan_id
+        ? String(notes.plan_id) === String(planId || '')
+        : String(notes.plan_name || '').trim().toLowerCase() === String(planName || '').slice(0, 60).trim().toLowerCase();
+      if (!samePlan) {
+        return res.status(400).json({ detail: 'This payment was made for a different plan.', code: 'PLAN_MISMATCH' });
+      }
+      // Money only held on the card is taken now, before the plan is given
+      if (check.payment.status === 'authorized') {
+        const captured = await capturePayment(paymentId, check.amountPaise);
+        if (!captured.ok) return res.status(gatewayStatus(captured.code)).json({ detail: captured.detail, code: captured.code });
       }
     }
 
     let subscription;
     try {
-      subscription = await Subscription.create({
+      subscription = await recordPurchase(req.user.id, {
         user_id: req.user.id,
         user_name: req.user.name || 'BillQT Member',
         user_email: req.user.email,
@@ -218,9 +296,8 @@ export const createSubscription = async (req, res, next) => {
         amount: price,
         prints_count: prints,
         payment_id: paymentId,
-        payment_status: 'completed',
-        ...(resolved.tier ? { expires_at: await tierPlanExpiry(req.user.id, planId, durationMonths) } : {})
-      });
+        payment_status: 'completed'
+      }, resolved.tier);
     } catch (createErr) {
       // The database refuses a second record for the same payment id
       if (createErr?.code === 'ER_DUP_ENTRY' || createErr?.code === '23505') {

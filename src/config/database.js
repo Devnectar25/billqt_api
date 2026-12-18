@@ -716,6 +716,7 @@ export const initDatabase = async () => {
                     ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS prints_count INTEGER DEFAULT 0;
                     ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS payment_id TEXT;
                     ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS payment_status TEXT DEFAULT 'completed';
+                    ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS start_date TIMESTAMP WITH TIME ZONE;
                 `);
             } catch (err) {
                 console.warn('⚠️ Subscriptions table migration check:', err.message);
@@ -1138,6 +1139,7 @@ export const initDatabase = async () => {
                 ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS prints_count INTEGER DEFAULT 0;
                 ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS payment_id TEXT;
                 ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS payment_status TEXT DEFAULT 'completed';
+                ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS start_date TIMESTAMP WITH TIME ZONE;
 
                 CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
                 CREATE INDEX IF NOT EXISTS idx_customers_user_id ON customers(user_id);
@@ -1610,6 +1612,7 @@ export const initDatabase = async () => {
             try { await sqliteRun('ALTER TABLE subscriptions ADD COLUMN prints_count INTEGER DEFAULT 0'); } catch (_) { }
             try { await sqliteRun('ALTER TABLE subscriptions ADD COLUMN payment_id TEXT'); } catch (_) { }
             try { await sqliteRun('ALTER TABLE subscriptions ADD COLUMN payment_status TEXT DEFAULT "completed"'); } catch (_) { }
+            try { await sqliteRun('ALTER TABLE subscriptions ADD COLUMN start_date DATETIME'); } catch (_) { }
 
             await sqliteRun(`
                 CREATE TABLE IF NOT EXISTS menu_items (

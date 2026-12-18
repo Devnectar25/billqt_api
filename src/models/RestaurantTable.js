@@ -1,7 +1,36 @@
 import { v4 as uuidv4 } from 'uuid';
-import { query, queryOne, insert, update, beginTransaction } from '../config/database.js';
+import { query, queryOne, insert, update, beginTransaction, isPostgres } from '../config/database.js';
 import { mergeOrders, sameOrder } from '../utils/orderMerge.js';
 import TableBill from './TableBill.js';
+
+/**
+ * restaurant_tables.needs_cleaning / cleaning_since: a room or table that was just used (its bill printed) is not ready
+ * for the next guest until someone marks it ready. Added on first use (nullable columns, safe while the app runs);
+ * memoised so it runs once per process.
+ */
+let cleaningColumns = null;
+export function ensureCleaningColumns() {
+    if (!cleaningColumns) {
+        cleaningColumns = (async () => {
+            const cols = ['needs_cleaning INTEGER DEFAULT 0', 'cleaning_since TEXT'];
+            for (const col of cols) {
+                if (isPostgres()) {
+                    await query(`ALTER TABLE restaurant_tables ADD COLUMN IF NOT EXISTS ${col}`);
+                    continue;
+                }
+                try {
+                    await query(`ALTER TABLE restaurant_tables ADD COLUMN ${col}`);
+                } catch (err) {
+                    if (!/duplicate column/i.test(err?.message || '')) throw err;
+                }
+            }
+        })().catch((err) => {
+            cleaningColumns = null;
+            throw err;
+        });
+    }
+    return cleaningColumns;
+}
 
 const plainDigits = (text) => text.replace(/[०-९]/g, (d) => String('०१२३४५६७८९'.indexOf(d)));
 
@@ -31,6 +60,8 @@ export default class RestaurantTable {
         }
         this.current_items = Array.isArray(parsedItems) ? parsedItems : [];
         this.total_amount = Number(data.total_amount || 0);
+        this.needs_cleaning = Boolean(Number(data.needs_cleaning || 0));
+        this.cleaning_since = data.cleaning_since || null;
         this.created_at = data.created_at;
         this.updated_at = data.updated_at;
     }
@@ -163,6 +194,19 @@ export default class RestaurantTable {
         if (dataToUpdate.status === 'AVAILABLE' || dataToUpdate.current_items === '[]') await TableBill.clear(userId, existing.id);
         const updated = await queryOne('SELECT * FROM restaurant_tables WHERE id = ?', [existing.id]);
         return updated ? new RestaurantTable(updated) : null;
+    }
+
+    /** marks a room or table as used and waiting to be cleaned (ready = false) or cleaned and ready (ready = true) */
+    static async setCleaning(userId, tableIdentifier, ready) {
+        if (!userId || !tableIdentifier) return null;
+        await ensureCleaningColumns();
+        const row = await this.find(userId, tableIdentifier);
+        if (!row) return null;
+        await query(
+            'UPDATE restaurant_tables SET needs_cleaning = ?, cleaning_since = ? WHERE id = ? AND user_id = ?',
+            [ready ? 0 : 1, ready ? null : new Date().toISOString(), row.id, userId]
+        );
+        return new RestaurantTable(await queryOne('SELECT * FROM restaurant_tables WHERE id = ? AND user_id = ?', [row.id, userId]));
     }
 
     static async resetTable(userId, tableIdentifier) {

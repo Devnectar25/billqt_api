@@ -1,5 +1,5 @@
 import express from 'express';
-import { getBills, createBill, getBill, updateBill, getBillStats, getTodayAnalytics, getMonthAnalytics, getPeriodAnalytics, getGstReport, deleteBill, markBillAsPrinted, markTableBillsAsPrinted, claimPrint, releasePrint } from '../controllers/billController.js';
+import { getBills, createBill, getBill, updateBill, getBillStats, getTodayAnalytics, getMonthAnalytics, getPeriodAnalytics, getGstReport, deleteBill, markBillAsPrinted, markTableBillsAsPrinted, claimPrint, releasePrint, setBillPayment } from '../controllers/billController.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { requirePlan, requireFeature } from '../utils/planEntitlements.js';
 
@@ -19,6 +19,7 @@ router.post('/print-claim', claimPrint);
 router.post('/print-release', releasePrint);
 router.post('/print-table/:tableNumber', markTableBillsAsPrinted);
 router.post('/:id/print', markBillAsPrinted);
+router.patch('/:id/payment', setBillPayment);
 router.get('/:id', getBill);
 router.put('/:id', updateBill);
 router.delete('/:id', deleteBill);

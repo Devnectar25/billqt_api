@@ -619,6 +619,18 @@ export default class Bill {
         await RestaurantTable.resetTable(userId, table.id);
     }
 
+    /**
+     * Records how a bill was paid after it printed: the "Payment collected?" question in the app.
+     * Changes only payment_mode (Cash / UPI / Card, or Credit when the money is not collected yet), wherever the bill is kept.
+     */
+    static async setPaymentMode(id, userId, mode) {
+        if (!id || !userId || !mode) return false;
+        for (const table of ['saved_bills', 'print_bills', 'bills']) {
+            await query(`UPDATE ${table} SET payment_mode = ? WHERE id = ? AND user_id = ?`, [mode, id, userId]);
+        }
+        return true;
+    }
+
     static async markAsPrinted(id, userId, { late = false } = {}) {
         if (!id || !userId) return false;
         const connection = await beginTransaction();

@@ -20,6 +20,7 @@ import { getJwtSecret, getAdminCookieOptions, adminLoginLimiter } from '../confi
 import { processUploadImage, sanitizeAssetUrl } from '../utils/imageUpload.js';
 import { mirrorLegacyProduct } from '../models/CatalogV2.js';
 import { normalizePhone, phoneToEmail, phoneFromEmail, isPhoneEmail } from '../utils/phone.js';
+import { clearEntitlementsCache } from '../utils/planEntitlements.js';
 
 const router = express.Router();
 
@@ -1044,6 +1045,27 @@ router.get('/plan-buyers', adminAuthMiddleware, adminCan('plan_buyers'), async (
     } catch (err) {
         console.error('❌ Error fetching plan buyers for admin:', err);
         return res.status(500).json({ detail: 'Failed to fetch plan buyers' });
+    }
+});
+
+// Cancels one plan purchase (a refund, a chargeback, a mistake). The record is kept for the history and the accounts;
+// only its status changes, so the account loses this purchase alone and keeps every other plan it holds.
+router.post('/plan-buyers/:id/cancel', adminAuthMiddleware, adminCan('grant_credits'), async (req, res) => {
+    try {
+        const id = String(req.params.id || '').trim();
+        const row = await queryOne('SELECT id, user_id, plan_id, payment_status FROM subscriptions WHERE id = ?', [id]);
+        if (!row) return res.status(404).json({ detail: 'This purchase was not found.' });
+        if (row.payment_status === 'cancelled') return res.json({ detail: 'This purchase was already cancelled.', subscription: row });
+        if (row.payment_status && row.payment_status !== 'completed') {
+            return res.status(409).json({ detail: `Only a completed purchase can be cancelled (this one is ${row.payment_status}).` });
+        }
+        await query("UPDATE subscriptions SET payment_status = 'cancelled' WHERE id = ? AND (payment_status = 'completed' OR payment_status IS NULL)", [id]);
+        clearEntitlementsCache(row.user_id);
+        console.log(`🚫 Admin ${req.admin?.email || req.admin?.id} cancelled purchase ${id} (${row.plan_id || 'pack'}) of user ${row.user_id}`);
+        return res.json({ detail: 'Purchase cancelled.', subscription: await queryOne('SELECT * FROM subscriptions WHERE id = ?', [id]) });
+    } catch (err) {
+        console.error('❌ Error cancelling a purchase:', err);
+        return res.status(500).json({ detail: 'Failed to cancel the purchase' });
     }
 });
 

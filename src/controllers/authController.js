@@ -8,6 +8,7 @@ import { normalizePhone, isPhoneEmail } from '../utils/phone.js';
 import Otp from '../models/Otp.js';
 import { paymentFieldsFromBody } from '../utils/paymentModes.js';
 import { shopTypeFields } from '../models/CatalogV2.js';
+import { notifyNewSignupPendingPayment } from '../services/signupAlert.js';
 
 export const checkAvailability = async (req, res, next) => {
     try {
@@ -177,6 +178,10 @@ export const register = async (req, res, next) => {
 
 
 
+        // New account that must buy a plan: email its shop details to the BillQT team (services/signupAlert.js).
+        // Started now and waited for (at most 6 s) before answering, because a serverless host may stop the work after.
+        const signupAlert = notifyNewSignupPendingPayment(user);
+
         // Generate token
         const token = generateToken(user.id);
         console.log('✅ Token generated');
@@ -187,6 +192,7 @@ export const register = async (req, res, next) => {
         });
 
         const userData = { ...user.toJSON(), staff_of: await getStaffContext(user.id), token };
+        await Promise.race([signupAlert, new Promise((resolve) => setTimeout(resolve, 6000))]);
         console.log('✅ Registration complete, returning user data');
         res.status(201).json(userData);
     } catch (err) {

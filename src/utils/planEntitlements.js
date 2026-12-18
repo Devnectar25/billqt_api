@@ -188,6 +188,14 @@ export async function getEntitlements(userId) {
     return value;
 }
 
+// a database time as milliseconds; SQLite's CURRENT_TIMESTAMP ("2026-12-18 12:00:00") is UTC. NaN when there is none.
+const timeOf = (v) => {
+    if (!v) return NaN;
+    if (v instanceof Date) return v.getTime();
+    const text = String(v);
+    return new Date(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(text) ? `${text.replace(' ', 'T')}Z` : text).getTime();
+};
+
 async function resolve(userId) {
     if (!PLANS_ENABLED) return { ...LEGACY };
     // a branch (Plan C) runs on its main owner's plan; without multi-branch in that plan it cannot be used
@@ -203,7 +211,7 @@ async function resolve(userId) {
     const made = user?.created_at ? new Date(user.created_at) : null;
 
     const subs = (await query(
-        `SELECT s.plan_id, s.plan_name, s.expires_at, p.tier FROM subscriptions s JOIN plans p ON p.id = s.plan_id
+        `SELECT s.plan_id, s.plan_name, s.start_date, s.expires_at, p.tier FROM subscriptions s JOIN plans p ON p.id = s.plan_id
          WHERE s.user_id = ? AND (s.payment_status = 'completed' OR s.payment_status IS NULL) AND p.tier IS NOT NULL
            AND s.expires_at IS NOT NULL`,
         [userId]
@@ -211,6 +219,8 @@ async function resolve(userId) {
     const now = Date.now();
     let best = null;
     let lastEnded = null;
+    // every plan running now, each with its own dates (a plan bought again: from its first start to its last end)
+    const running = new Map();
     for (const s of subs) {
         const tier = TIERS[s.tier];
         const ends = new Date(s.expires_at).getTime();
@@ -219,13 +229,33 @@ async function resolve(userId) {
             if (!lastEnded || ends > new Date(lastEnded.expires_at).getTime()) lastEnded = s;
             continue;
         }
+        const starts = timeOf(s.start_date);
+        const run = running.get(s.tier);
+        running.set(s.tier, {
+            tier: s.tier, plan_id: s.plan_id, plan_name: s.plan_name,
+            starts: Math.min(run?.starts ?? Infinity, Number.isNaN(starts) ? Infinity : starts),
+            ends: Math.max(run?.ends ?? 0, ends),
+            current: Boolean(run?.current) || Number.isNaN(starts) || starts <= now
+        });
+        // a renewal waiting for the record it extends gives nothing yet (it counts from its own start)
+        if (!Number.isNaN(starts) && starts > now) continue;
         if (!best || tier.rank > TIERS[best.tier].rank || (tier.rank === TIERS[best.tier].rank && ends > new Date(best.expires_at).getTime())) best = s;
     }
+    const activePlans = [...running.values()]
+        .filter((p) => p.current)
+        .sort((a, b) => TIERS[b.tier].rank - TIERS[a.tier].rank)
+        .map((p) => ({
+            tier: p.tier, plan_id: p.plan_id, plan_name: p.plan_name,
+            starts_at: Number.isFinite(p.starts) ? new Date(p.starts).toISOString() : null,
+            expires_at: new Date(p.ends).toISOString()
+        }));
     if (best) {
         const year = planYear(made, now);
         return {
             ...TIERS[best.tier], tier: best.tier, enforced: true, plan_id: best.plan_id, plan_name: best.plan_name,
-            expires_at: new Date(best.expires_at).toISOString(),
+            // the best plan runs to the end of its last renewal
+            expires_at: activePlans.find((p) => p.tier === best.tier)?.expires_at || new Date(best.expires_at).toISOString(),
+            active_plans: activePlans,
             period_start: year ? year.start.toISOString() : null,
             period_end: year ? year.end.toISOString() : null,
             registered_at: made && !Number.isNaN(made.getTime()) ? made.toISOString() : null
@@ -251,6 +281,8 @@ export function publicEntitlements(ent) {
         plan_id: ent.plan_id || null,
         plan_name: ent.plan_name || null,
         expires_at: ent.expires_at || null,
+        // every plan the account holds now, best first, each with its own start and end
+        active_plans: Array.isArray(ent.active_plans) ? ent.active_plans : [],
         history: ent.history,
         history_from: start ? start.toISOString() : null,
         period_start: ent.period_start || null,
