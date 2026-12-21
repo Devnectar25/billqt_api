@@ -88,6 +88,20 @@ export const fetchOrder = async (orderId) => {
     return { ok: true, order };
 };
 
+// Every payment tried for an order. { ok: true, payments } or { ok: false, code, detail }
+export const fetchOrderPayments = async (orderId) => {
+    if (!paymentsConfigured()) return { ok: false, code: 'NOT_CONFIGURED', detail: 'Payment verification is not configured on the server.' };
+    if (!/^order_[A-Za-z0-9]+$/.test(String(orderId || ''))) return { ok: false, code: 'NO_ORDER', detail: 'This payment was not made for a BillQT order.' };
+    try {
+        const res = await fetch(`${apiBase()}/orders/${orderId}/payments`, { headers: { Authorization: authHeader() }, signal: AbortSignal.timeout(10000) });
+        const body = await res.json().catch(() => null);
+        if (!res.ok || !Array.isArray(body?.items)) return { ok: false, code: 'NOT_FOUND', detail: 'The order for this payment could not be found.' };
+        return { ok: true, payments: body.items };
+    } catch (_) {
+        return { ok: false, code: 'GATEWAY_UNREACHABLE', detail: 'Could not reach the payment gateway to confirm the payment. Please try again.' };
+    }
+};
+
 // Takes the money of a payment that is only authorized (held on the card), so a plan is never given for money that
 // Razorpay would hand back later. A payment captured meanwhile (auto-capture) counts as done.
 // { ok: true } or { ok: false, code, detail }
