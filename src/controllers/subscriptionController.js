@@ -8,7 +8,7 @@ import { PLANS_ENABLED, TIERS, getEntitlements, clearEntitlementsCache } from '.
 import Shop from '../models/Shop.js';
 import { resolveShopType } from '../models/CatalogV2.js';
 import { priceForPrints, MIN_PRINTS, MAX_PRINTS } from '../utils/pricing.js';
-import { verifyPayment, verifyRazorpaySignature, paymentsConfigured, unverifiedPaymentsAllowed, createOrder, fetchOrder, capturePayment } from '../utils/razorpay.js';
+import { verifyPayment, verifyRazorpaySignature, paymentsConfigured, unverifiedPaymentsAllowed, createOrder, fetchOrder, fetchOrderPayments, capturePayment } from '../utils/razorpay.js';
 
 /**
  * Authoritative server-side plan and price resolver.
@@ -187,6 +187,31 @@ export const createPaymentOrder = async (req, res, next) => {
     });
   } catch (err) {
     console.error('❌ Error creating payment order:', err);
+    next(err);
+  }
+};
+
+// "Was this order paid?", asked by the app while Razorpay's window is open and when the app is opened again: a payment
+// made with the QR code or in a UPI app can go through without that window ever telling the page. It only reports;
+// the plan is still given by createSubscription below, with all of its checks.
+export const getPaymentOrderStatus = async (req, res, next) => {
+  try {
+    const gatewayStatus = (code) => (code === 'NOT_CONFIGURED' ? 503 : code === 'GATEWAY_UNREACHABLE' ? 502 : 404);
+    const [made, tried] = await Promise.all([fetchOrder(req.params.orderId), fetchOrderPayments(req.params.orderId)]);
+    const bad = !made.ok ? made : !tried.ok ? tried : null;
+    if (bad) return res.status(gatewayStatus(bad.code)).json({ detail: bad.detail, code: bad.code });
+    // someone else's order looks the same as one that does not exist
+    if (String(made.order.notes?.user_id || '') !== String(req.user.id)) {
+      return res.status(404).json({ detail: 'The order for this payment could not be found.', code: 'NOT_FOUND' });
+    }
+    const paid = tried.payments.find((p) => p.status === 'captured') || tried.payments.find((p) => p.status === 'authorized');
+    if (!paid) {
+      const failed = tried.payments.filter((p) => p.status === 'failed').sort((a, b) => b.created_at - a.created_at)[0];
+      return res.json({ paid: false, failed_reason: failed ? (failed.error_description || 'Transaction failed or was declined.') : null });
+    }
+    const used = await query('SELECT id FROM subscriptions WHERE payment_id = ? LIMIT 1', [paid.id]);
+    res.json({ paid: true, payment_id: paid.id, recorded: Boolean(used && used.length) });
+  } catch (err) {
     next(err);
   }
 };
