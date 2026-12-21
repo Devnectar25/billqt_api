@@ -184,7 +184,11 @@ export async function getEntitlements(userId) {
     const hit = cache.get(key);
     if (hit && Date.now() - hit.at < TTL) return hit.value;
     const value = await resolve(userId);
-    cache.set(key, { at: Date.now(), value });
+    // "No plan yet" is never remembered. On Vercel several copies of this server run at once and clearEntitlementsCache
+    // only reaches the one that recorded the payment: another copy would keep answering "choose a plan" for a while and
+    // send a shop that has just paid back to the plan screen.
+    if (value.needs_plan) cache.delete(key);
+    else cache.set(key, { at: Date.now(), value });
     return value;
 }
 
