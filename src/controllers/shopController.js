@@ -9,6 +9,8 @@ import { processUploadImage } from '../utils/imageUpload.js';
 import { shopTypeFields, shopTypeForShop } from '../models/CatalogV2.js';
 
 const BUCKET_NAME = 'Shop_Profile';
+// the same limit as the field in the app (Shop.jsx)
+const MAX_RECEIPT_FOOTER = 120;
 
 /**
  * Uploads a validated raster shop profile image to Supabase Storage bucket named 'Shop_Profile'
@@ -111,6 +113,15 @@ export const updateShop = async (req, res, next) => {
 
     if (req.body.default_template_id !== undefined) {
       updates.default_template_id = String(req.body.default_template_id).trim();
+    }
+
+    // the shop's own message at the bottom of bills; empty = the receipt template's message
+    if (req.body.receipt_footer !== undefined) {
+      const message = String(req.body.receipt_footer ?? '').replace(/\s+/g, ' ').trim();
+      if (message.length > MAX_RECEIPT_FOOTER) {
+        return res.status(400).json({ detail: `The message at the bottom of bills cannot exceed ${MAX_RECEIPT_FOOTER} characters` });
+      }
+      updates.receipt_footer = message;
     }
 
     if (req.body.default_discount !== undefined) {

@@ -30,6 +30,8 @@ export default class Shop {
         this.default_payment_mode = pickDefaultPaymentMode(data.default_payment_mode, this.payment_modes, this.split_payment === 1);
         // UPI ID the payment QR code on bills is made from
         this.upi_id = normalizeUpiId(data.upi_id);
+        // the shop's own last line on its bills ('' = the message of the receipt template)
+        this.receipt_footer = data.receipt_footer || '';
         // GST: products carry a GST % (added to their price) / bills show the GST breakdown
         this.gst_enabled = flag(data.gst_enabled);
         this.gst_on_bill = this.gst_enabled ? flag(data.gst_on_bill) : 0;

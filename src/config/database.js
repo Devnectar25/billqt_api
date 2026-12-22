@@ -222,6 +222,10 @@ export const ensureInventorySchema = async () => {
                     await pgPool.query('ALTER TABLE shops ADD COLUMN IF NOT EXISTS upi_id TEXT');
                 }
             });
+            await step('shop bill message', async () => {
+                const col = await pgPool.query("SELECT 1 FROM information_schema.columns WHERE table_name = 'shops' AND column_name = 'receipt_footer'");
+                if (!col.rowCount) await pgPool.query('ALTER TABLE shops ADD COLUMN IF NOT EXISTS receipt_footer TEXT');
+            });
             // in-app notifications (the bell): each user's own notices and when they last opened the list
             await step('in-app notifications', async () => {
                 const t = await pgPool.query("SELECT to_regclass('public.user_notifications') AS a, to_regclass('public.notification_state') AS b");
@@ -369,6 +373,8 @@ export const ensureInventorySchema = async () => {
                 'ALTER TABLE shops ADD COLUMN payment_modes TEXT',
                 'ALTER TABLE shops ADD COLUMN default_payment_mode TEXT',
                 'ALTER TABLE shops ADD COLUMN upi_id TEXT',
+                // the shop's own message at the bottom of bills
+                'ALTER TABLE shops ADD COLUMN receipt_footer TEXT',
                 // GST per product, the shop's GST switches, and the rate on each bill line
                 'ALTER TABLE user_menu_items ADD COLUMN gst_rate REAL DEFAULT 0',
                 'ALTER TABLE shops ADD COLUMN gst_enabled INTEGER DEFAULT 0',
